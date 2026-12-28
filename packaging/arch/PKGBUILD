@@ -1,0 +1,61 @@
+# Arch Linux package libfprint 1.94.100-2 (Jan Alexander Steffens (heftig) and
+# contributors) plus the finger-ready light for the Synaptics sensor 06cb:0106.
+pkgname=libfprint
+pkgver=1.94.100
+pkgrel=2.2
+pkgdesc="Library for fingerprint readers (with finger-ready light for Synaptics 06cb:0106)"
+url="https://fprint.freedesktop.org/"
+arch=(x86_64)
+license=(LGPL-2.1-or-later)
+depends=(
+  libgcc
+  glib2
+  glibc
+  libgudev
+  libgusb
+  openssl
+  pixman
+)
+makedepends=(
+  git
+  glib2-devel
+  gobject-introspection
+  meson
+  python-cairo
+  python-gobject
+  systemd
+)
+checkdepends=(
+  cairo
+  umockdev
+)
+provides=(libfprint-2.so)
+groups=(fprint)
+options=(!debug)
+_patch=0001-synaptics-finger-ready-light.patch
+source=(
+  "git+https://gitlab.freedesktop.org/libfprint/libfprint.git#tag=v$pkgver"
+  "$_patch"
+)
+b2sums=('56cbe62a6d4b98d1de90f45bae8de605418802d1b4d8d5dc55a8557a65045b115df51daf8385decdebd8aea79c86103467d5a327cbd461030d450f0e15466d08'
+        '5a6917fa677ee21420c54032393438b772dee44a8b42fb71caa32348f5ee2603815f704eab8488b1f9d0aa3672f8e7c1f2774f87c5667278d60596742146022b')
+
+prepare() {
+  cd $pkgname
+  patch -Np1 -i "../$_patch"
+}
+
+build() {
+  arch-meson $pkgname build -D drivers=all -D installed-tests=false -D doc=false
+  meson compile -C build
+}
+
+check() {
+  # The unrelated test egis_etu905 fails now and then under full load, with
+  # and without the patch.
+  meson test -C build --print-errorlogs --num-processes 4
+}
+
+package() {
+  meson install -C build --destdir "$pkgdir"
+}

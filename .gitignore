@@ -1,0 +1,9 @@
+# never commit a pairing key
+*.pairing
+# build results
+*.pkg.tar.*
+*.log
+/packaging/arch/libfprint/
+/packaging/arch/pkg/
+/packaging/arch/src/
+__pycache__/

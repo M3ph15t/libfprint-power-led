@@ -1,0 +1,1187 @@
+From 9f80d59d2d6029a9defcf3f4e3f817f09c45031d Mon Sep 17 00:00:00 2001
+From: M3ph15t <122519933+M3ph15t@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 17:29:27 +0100
+Subject: [PATCH] synaptics: Add finger-ready light for 06cb:0106
+
+On some HP notebooks the fingerprint sensor drives the power LED and
+lights it while it waits for a finger. Windows does this, libfprint did
+not. The sensor only accepts the signal (SIG_AL0_PIN) inside a TLS
+session from a host it has been paired with.
+
+Add a small TLS client for the sensor's dialect and switch the light on
+when the device is opened. A USB reset on close switches it off again.
+
+Nothing changes unless /etc/libfprint/synaptics-led.pairing exists. A
+failure is logged and never prevents the sensor from being used.
+
+Tested on an HP ZBook Ultra G1a.
+---
+ libfprint/drivers/synaptics/synaptics-led.c | 775 ++++++++++++++++++++
+ libfprint/drivers/synaptics/synaptics-led.h |  43 ++
+ libfprint/drivers/synaptics/synaptics.c     | 216 +++++-
+ libfprint/drivers/synaptics/synaptics.h     |  10 +
+ libfprint/meson.build                       |   1 +
+ meson.build                                 |   2 +-
+ 6 files changed, 1045 insertions(+), 2 deletions(-)
+ create mode 100644 libfprint/drivers/synaptics/synaptics-led.c
+ create mode 100644 libfprint/drivers/synaptics/synaptics-led.h
+
+diff --git a/libfprint/drivers/synaptics/synaptics-led.c b/libfprint/drivers/synaptics/synaptics-led.c
+new file mode 100644
+index 000000000000..dbb73379132a
+--- /dev/null
++++ b/libfprint/drivers/synaptics/synaptics-led.c
+@@ -0,0 +1,775 @@
++/*
++ * Finger-ready light for Synaptics sensors that drive the power LED
++ *
++ * Some HP notebooks light the power button while the sensor waits for a
++ * finger. The sensor only accepts the signal for that (SIG_AL0_PIN) inside a
++ * TLS session, and only from a host it has been paired with.
++ *
++ * The session is TLS 1.2 with ECDH(E) P-256, ECDSA and AES-256-GCM, but with
++ * several deviations from the standard. They were documented by the synaTudor
++ * project (https://github.com/Popax21/synaTudor, "rev" branch) and by
++ * https://github.com/AvrumFeldman/synaTudorMiS (both LGPL-2.1-or-later).
++ * Because of them a stock TLS library cannot be used. This file implements
++ * exactly one handshake flow and fails on anything unexpected.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ */
++
++#include <errno.h>
++#include <fcntl.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <openssl/bn.h>
++#include <openssl/core_names.h>
++#include <openssl/crypto.h>
++#include <openssl/evp.h>
++#include <openssl/kdf.h>
++#include <openssl/param_build.h>
++#include <openssl/rand.h>
++
++#include "synaptics-led.h"
++
++#define KEY_FIELD 68
++#define CERT_SIZE 400
++#define EC_SIZE 32
++#define POINT_SIZE (1 + 2 * EC_SIZE)
++#define RANDOM_SIZE 32
++#define SESSION_ID_SIZE 7
++#define MASTER_SIZE 48
++#define VERIFY_SIZE 12
++#define GCM_KEY 32
++#define GCM_SALT 4
++#define GCM_NONCE 8
++#define GCM_TAG 16
++#define REPLY_SIZE 4096
++
++#define REC_CCS 20
++#define REC_ALERT 21
++#define REC_HANDSHAKE 22
++#define REC_DATA 23
++
++#define CMD_TLS_DATA 0x44
++
++typedef struct
++{
++  guint8 key[GCM_KEY];
++  guint8 salt[GCM_SALT];
++} Keys;
++
++typedef struct
++{
++  const SynapticsLedIo *io;
++
++  EVP_PKEY             *host_key;
++  EVP_PKEY             *sensor_key;
++  const guint8         *host_cert;
++
++  GByteArray           *transcript;
++  guint8                randoms[2 * RANDOM_SIZE]; /* client, then server */
++  guint8                master[MASTER_SIZE];
++  Keys                  tx, rx;
++  guint64               tx_seq, rx_seq;
++  gboolean              tx_encrypted, rx_encrypted;
++} Tls;
++
++static const guint8 cmd_al0[] = {
++  0xab, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
++  'S', 'I', 'G', '_', 'A', 'L', '0', '_', 'P', 'I', 'N',
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00,
++  0x01, 0x00, 0x00, 0x00, /* new state, little endian */
++};
++G_STATIC_ASSERT (sizeof (cmd_al0) == 37);
++
++#define CMD_LED_SIZE (1 + 4 + 6 * 20)
++
++#define FAIL(...)                                                       \
++  G_STMT_START {                                                        \
++    g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, __VA_ARGS__); \
++    return FALSE;                                                       \
++  } G_STMT_END
++
++static void
++put_be (GByteArray *a, guint32 value, guint bytes)
++{
++  while (bytes--)
++    {
++      guint8 b = value >> (8 * bytes);
++
++      g_byte_array_append (a, &b, 1);
++    }
++}
++
++static guint32
++get_be (const guint8 *p, guint bytes)
++{
++  guint32 v = 0;
++
++  while (bytes--)
++    v = v << 8 | *p++;
++  return v;
++}
++
++/* ---- keys and certificates ---- */
++
++static gboolean
++all_zero (const guint8 *p, gsize len)
++{
++  while (len--)
++    if (*p++)
++      return FALSE;
++  return TRUE;
++}
++
++static void
++reverse (guint8 *dst, const guint8 *src, gsize len)
++{
++  for (gsize i = 0; i < len; i++)
++    dst[i] = src[len - 1 - i];
++}
++
++/* Extracts the public point from one of the sensor's 400 byte certificates. */
++static gboolean
++cert_get_point (const guint8 *cert, guint8 point[POINT_SIZE])
++{
++  const guint8 *x = cert + 4;
++  const guint8 *y = x + KEY_FIELD;
++
++  if (cert[0] != 0x3f || cert[1] != 0x5f || cert[2] != 23 || cert[3] != 0 ||
++      !all_zero (x + EC_SIZE, KEY_FIELD - EC_SIZE) ||
++      !all_zero (y + EC_SIZE, KEY_FIELD - EC_SIZE))
++    return FALSE;
++
++  point[0] = 0x04;
++  reverse (point + 1, x, EC_SIZE);
++  reverse (point + 1 + EC_SIZE, y, EC_SIZE);
++  return TRUE;
++}
++
++static EVP_PKEY *
++load_key (const guint8 point[POINT_SIZE], const guint8 *priv_le)
++{
++  EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_name (NULL, "EC", NULL);
++  OSSL_PARAM_BLD *bld = OSSL_PARAM_BLD_new ();
++  OSSL_PARAM *params = NULL;
++  BIGNUM *priv = priv_le ? BN_lebin2bn (priv_le, EC_SIZE, NULL) : NULL;
++  EVP_PKEY *key = NULL;
++
++  if (ctx && bld && (!priv_le || priv) &&
++      OSSL_PARAM_BLD_push_utf8_string (bld, OSSL_PKEY_PARAM_GROUP_NAME,
++                                       "prime256v1", 0) &&
++      OSSL_PARAM_BLD_push_octet_string (bld, OSSL_PKEY_PARAM_PUB_KEY,
++                                        point, POINT_SIZE) &&
++      (!priv_le || OSSL_PARAM_BLD_push_BN (bld, OSSL_PKEY_PARAM_PRIV_KEY, priv)) &&
++      (params = OSSL_PARAM_BLD_to_param (bld)) &&
++      EVP_PKEY_fromdata_init (ctx) > 0 &&
++      EVP_PKEY_fromdata (ctx, &key, priv_le ? EVP_PKEY_KEYPAIR : EVP_PKEY_PUBLIC_KEY,
++                         params) > 0)
++    {
++      EVP_PKEY_CTX *check = EVP_PKEY_CTX_new_from_pkey (NULL, key, NULL);
++
++      /* Is the point on the curve, and does the private key belong to it? */
++      if (!check ||
++          (priv_le ? EVP_PKEY_check (check) : EVP_PKEY_public_check (check)) <= 0)
++        g_clear_pointer (&key, EVP_PKEY_free);
++      EVP_PKEY_CTX_free (check);
++    }
++
++  OSSL_PARAM_free (params);
++  OSSL_PARAM_BLD_free (bld);
++  BN_clear_free (priv);
++  EVP_PKEY_CTX_free (ctx);
++  return key;
++}
++
++static void
++wipe_and_free (gpointer data)
++{
++  OPENSSL_cleanse (data, SYNAPTICS_LED_PAIRING_SIZE);
++  g_free (data);
++}
++
++GBytes *
++synaptics_led_load_pairing (const char *path, GError **error)
++{
++  guint8 *data;
++  struct stat st;
++  gsize done = 0;
++  int fd;
++
++  fd = open (path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++  if (fd < 0)
++    {
++      int errsv = errno;
++
++      g_set_error (error, G_IO_ERROR, g_io_error_from_errno (errsv),
++                   "%s: %s", path, g_strerror (errsv));
++      return NULL;
++    }
++
++  if (fstat (fd, &st) < 0 || !S_ISREG (st.st_mode) ||
++      (st.st_uid != 0 && st.st_uid != geteuid ()) || (st.st_mode & 077) ||
++      st.st_size != SYNAPTICS_LED_PAIRING_SIZE)
++    {
++      close (fd);
++      g_set_error (error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
++                   "%s: wrong type, owner, mode or size", path);
++      return NULL;
++    }
++
++  data = g_malloc0 (SYNAPTICS_LED_PAIRING_SIZE);
++  while (done < SYNAPTICS_LED_PAIRING_SIZE)
++    {
++      gssize n = read (fd, data + done, SYNAPTICS_LED_PAIRING_SIZE - done);
++
++      if (n < 0 && errno == EINTR)
++        continue;
++      if (n <= 0)
++        break;
++      done += n;
++    }
++  close (fd);
++
++  if (done != SYNAPTICS_LED_PAIRING_SIZE)
++    {
++      wipe_and_free (data);
++      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED, "%s: short read", path);
++      return NULL;
++    }
++
++  return g_bytes_new_with_free_func (data, SYNAPTICS_LED_PAIRING_SIZE,
++                                     wipe_and_free, data);
++}
++
++/* ---- cryptography ---- */
++
++static gboolean
++prf (const guint8 *secret, gsize secret_len, const char *label,
++     const guint8 *seed, gsize seed_len, guint8 *out, gsize out_len)
++{
++  EVP_KDF *kdf = EVP_KDF_fetch (NULL, "TLS1-PRF", NULL);
++  EVP_KDF_CTX *ctx = kdf ? EVP_KDF_CTX_new (kdf) : NULL;
++  OSSL_PARAM params[] = {
++    OSSL_PARAM_construct_utf8_string (OSSL_KDF_PARAM_DIGEST, (char *) "SHA384", 0),
++    OSSL_PARAM_construct_octet_string (OSSL_KDF_PARAM_SECRET, (void *) secret, secret_len),
++    OSSL_PARAM_construct_octet_string (OSSL_KDF_PARAM_SEED, (void *) label, strlen (label)),
++    OSSL_PARAM_construct_octet_string (OSSL_KDF_PARAM_SEED, (void *) seed, seed_len),
++    OSSL_PARAM_construct_end (),
++  };
++  gboolean ok = ctx && EVP_KDF_derive (ctx, out, out_len, params) > 0;
++
++  EVP_KDF_CTX_free (ctx);
++  EVP_KDF_free (kdf);
++  return ok;
++}
++
++/* Hash of the handshake so far. The sensor uses SHA-256 here although the
++ * cipher suite asks for SHA-384, and it leaves out both Finished messages. */
++static gboolean
++finished_data (Tls *tls, const char *label, guint8 out[VERIFY_SIZE])
++{
++  guint8 hash[32];
++
++  return EVP_Digest (tls->transcript->data, tls->transcript->len, hash, NULL,
++                     EVP_sha256 (), NULL) > 0 &&
++         prf (tls->master, MASTER_SIZE, label, hash, sizeof (hash), out, VERIFY_SIZE);
++}
++
++static gboolean
++derive_keys (Tls *tls, EVP_PKEY *ephemeral)
++{
++  EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_pkey (NULL, ephemeral, NULL);
++  guint8 premaster[EC_SIZE];
++  guint8 block[2 * GCM_KEY + 2 * GCM_SALT];
++  gsize len = sizeof (premaster);
++  gboolean ok;
++
++  /* Against the key from the sensor's certificate: only the sensor we have
++   * been paired with can finish the handshake. */
++  ok = ctx && EVP_PKEY_derive_init (ctx) > 0 &&
++       EVP_PKEY_derive_set_peer (ctx, tls->sensor_key) > 0 &&
++       EVP_PKEY_derive (ctx, premaster, &len) > 0 && len == sizeof (premaster) &&
++       prf (premaster, len, "master secret", tls->randoms, sizeof (tls->randoms),
++            tls->master, MASTER_SIZE);
++
++  /* The sensor keeps client, server order here as well (standard: reversed). */
++  ok = ok && prf (tls->master, MASTER_SIZE, "key expansion", tls->randoms,
++                  sizeof (tls->randoms), block, sizeof (block));
++  if (ok)
++    {
++      memcpy (tls->tx.key, block, GCM_KEY);
++      memcpy (tls->rx.key, block + GCM_KEY, GCM_KEY);
++      memcpy (tls->tx.salt, block + 2 * GCM_KEY, GCM_SALT);
++      memcpy (tls->rx.salt, block + 2 * GCM_KEY + GCM_SALT, GCM_SALT);
++    }
++
++  OPENSSL_cleanse (premaster, sizeof (premaster));
++  OPENSSL_cleanse (block, sizeof (block));
++  EVP_PKEY_CTX_free (ctx);
++  return ok;
++}
++
++static void
++record_aad (guint8 aad[13], guint64 seq, guint8 type, guint16 len)
++{
++  guint64 seq_be = GUINT64_TO_BE (seq);
++
++  memcpy (aad, &seq_be, 8);
++  aad[8] = type;
++  aad[9] = aad[10] = 3;
++  aad[11] = len >> 8;
++  aad[12] = len;
++}
++
++static gboolean
++gcm (gboolean encrypt, const Keys *keys, const guint8 nonce[GCM_NONCE],
++     const guint8 aad[13], const guint8 *in, gsize len, guint8 *out,
++     guint8 tag[GCM_TAG])
++{
++  EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new ();
++  guint8 iv[GCM_SALT + GCM_NONCE];
++  int n = 0, rest = 0;
++  gboolean ok;
++
++  memcpy (iv, keys->salt, GCM_SALT);
++  memcpy (iv + GCM_SALT, nonce, GCM_NONCE);
++
++  /* 12 bytes is the default IV length for GCM */
++  ok = ctx &&
++       EVP_CipherInit_ex (ctx, EVP_aes_256_gcm (), NULL, keys->key, iv, encrypt) > 0 &&
++       EVP_CipherUpdate (ctx, NULL, &n, aad, 13) > 0 &&
++       EVP_CipherUpdate (ctx, out, &n, in, len) > 0 && (gsize) n == len &&
++       (encrypt ||
++        EVP_CIPHER_CTX_ctrl (ctx, EVP_CTRL_AEAD_SET_TAG, GCM_TAG, tag) > 0) &&
++       EVP_CipherFinal_ex (ctx, out + n, &rest) > 0 && rest == 0 &&
++       (!encrypt ||
++        EVP_CIPHER_CTX_ctrl (ctx, EVP_CTRL_AEAD_GET_TAG, GCM_TAG, tag) > 0);
++
++  EVP_CIPHER_CTX_free (ctx);
++  return ok;
++}
++
++/* ---- records ---- */
++
++static gboolean
++put_record (Tls *tls, GByteArray *out, guint8 type, const guint8 *data, gsize len,
++            GError **error)
++{
++  put_be (out, type, 1);
++  put_be (out, 0x0303, 2);
++
++  if (!tls->tx_encrypted)
++    {
++      put_be (out, len, 2);
++      g_byte_array_append (out, data, len);
++      return TRUE;
++    }
++
++  guint64 nonce = GUINT64_TO_BE (tls->tx_seq);
++  g_autofree guint8 *cipher = g_malloc (len);
++  guint8 aad[13], tag[GCM_TAG];
++
++  record_aad (aad, tls->tx_seq, type, len);
++  if (!gcm (TRUE, &tls->tx, (guint8 *) &nonce, aad, data, len, cipher, tag))
++    FAIL ("could not encrypt a TLS record");
++  tls->tx_seq++;
++
++  put_be (out, GCM_NONCE + len + GCM_TAG, 2);
++  g_byte_array_append (out, (guint8 *) &nonce, GCM_NONCE);
++  g_byte_array_append (out, cipher, len);
++  g_byte_array_append (out, tag, GCM_TAG);
++  return TRUE;
++}
++
++/* Takes the next record from *data, which must have the given type, and
++ * decrypts it in place. */
++static gboolean
++take_record (Tls *tls, guint8 **data, gsize *left, guint8 type,
++             guint8 **body, gsize *body_len, GError **error)
++{
++  guint8 *rec = *data;
++  guint8 *payload = rec + 5;
++  gsize len;
++
++  if (*left < 5 || rec[1] != 3 || rec[2] != 3)
++    FAIL ("reply is not a TLS record (%" G_GSIZE_FORMAT " bytes)", *left);
++  len = get_be (rec + 3, 2);
++  if (len > *left - 5)
++    FAIL ("truncated TLS record");
++
++  *data += 5 + len;
++  *left -= 5 + len;
++
++  if (tls->rx_encrypted)
++    {
++      guint8 aad[13];
++
++      if (len < GCM_NONCE + GCM_TAG)
++        FAIL ("encrypted TLS record is too short");
++      len -= GCM_NONCE + GCM_TAG;
++      record_aad (aad, tls->rx_seq, rec[0], len);
++      if (!gcm (FALSE, &tls->rx, payload, aad, payload + GCM_NONCE, len,
++                payload + GCM_NONCE, payload + GCM_NONCE + len))
++        FAIL ("TLS record failed authentication");
++      tls->rx_seq++;
++      payload += GCM_NONCE;
++    }
++
++  if (rec[0] == REC_ALERT && type != REC_ALERT && len == 2)
++    FAIL ("sensor sent TLS alert %u", payload[1]);
++  if (rec[0] != type)
++    FAIL ("expected TLS record type %u, got %u", type, rec[0]);
++
++  *body = payload;
++  *body_len = len;
++  return TRUE;
++}
++
++/* ---- handshake ---- */
++
++static void
++put_handshake (Tls *tls, GByteArray *out, guint8 type, const guint8 *body, gsize len)
++{
++  guint start = out->len;
++
++  put_be (out, type, 1);
++  put_be (out, len, 3);
++  g_byte_array_append (out, body, len);
++  g_byte_array_append (tls->transcript, out->data + start, out->len - start);
++}
++
++static gboolean
++send_client_hello (Tls *tls, GByteArray *out, GError **error)
++{
++  /* No extension length, no compression methods: as the Windows driver. */
++  static const guint8 tail[] = {
++    0x00, 0x02, 0xc0, 0x2e,                         /* one cipher suite */
++    0x00,                                           /* no compression */
++    0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x17, /* group P-256 */
++    0x00, 0x0b, 0x00, 0x02, 0x01, 0x00,             /* uncompressed points */
++  };
++  static const guint8 session_id[SESSION_ID_SIZE] = { 0 };
++
++  g_autoptr(GByteArray) body = g_byte_array_new ();
++  g_autoptr(GByteArray) msg = g_byte_array_new ();
++
++  if (RAND_bytes (tls->randoms, RANDOM_SIZE) <= 0)
++    FAIL ("no random numbers");
++
++  put_be (body, 0x0303, 2);
++  g_byte_array_append (body, tls->randoms, RANDOM_SIZE);
++  put_be (body, SESSION_ID_SIZE, 1);
++  g_byte_array_append (body, session_id, SESSION_ID_SIZE);
++  g_byte_array_append (body, tail, sizeof (tail));
++
++  put_handshake (tls, msg, 1, body->data, body->len);
++  return put_record (tls, out, REC_HANDSHAKE, msg->data, msg->len, error);
++}
++
++static gboolean
++read_server_hello (Tls *tls, guint8 *data, gsize left, GError **error)
++{
++  /* certificate request: one type, ECDSA sign; two more bytes */
++  static const guint8 cert_request[] = { 0x01, 0x40 };
++  static const guint8 order[] = { 2, 13, 14 };
++  guint seen = 0;
++
++  while (left > 0)
++    {
++      guint8 *msg;
++      gsize len;
++
++      if (!take_record (tls, &data, &left, REC_HANDSHAKE, &msg, &len, error))
++        return FALSE;
++
++      while (len > 0)
++        {
++          const guint8 *body = msg + 4;
++          gsize size;
++
++          if (len < 4 || (size = get_be (msg + 1, 3)) > len - 4)
++            FAIL ("truncated handshake message");
++          if (seen >= G_N_ELEMENTS (order) || msg[0] != order[seen++])
++            FAIL ("unexpected handshake message %u", msg[0]);
++
++          switch (msg[0])
++            {
++            case 2: /* ServerHello; some firmware sets bit 7 of the version */
++              if (size != 2 + RANDOM_SIZE + 1 + SESSION_ID_SIZE + 3 ||
++                  body[0] != 3 || (body[1] & 0x7f) != 3 ||
++                  body[2 + RANDOM_SIZE] != SESSION_ID_SIZE ||
++                  get_be (body + size - 3, 3) != 0xc02e00)
++                FAIL ("unexpected ServerHello");
++              memcpy (tls->randoms + RANDOM_SIZE, body + 2, RANDOM_SIZE);
++              break;
++
++            case 13: /* CertificateRequest */
++              if (size != 4 || memcmp (body, cert_request, sizeof (cert_request)) != 0)
++                FAIL ("unexpected CertificateRequest");
++              break;
++
++            case 14: /* ServerHelloDone */
++              if (size != 0)
++                FAIL ("unexpected ServerHelloDone");
++              break;
++            }
++
++          g_byte_array_append (tls->transcript, msg, 4 + size);
++          msg += 4 + size;
++          len -= 4 + size;
++        }
++    }
++
++  if (seen != G_N_ELEMENTS (order))
++    FAIL ("incomplete server handshake");
++  return TRUE;
++}
++
++static gboolean
++sign_transcript (Tls *tls, guint8 *sig, gsize *sig_len)
++{
++  EVP_MD_CTX *ctx = EVP_MD_CTX_new ();
++  gboolean ok = ctx &&
++                EVP_DigestSignInit (ctx, NULL, EVP_sha256 (), NULL, tls->host_key) > 0 &&
++                EVP_DigestSign (ctx, sig, sig_len, tls->transcript->data,
++                                tls->transcript->len) > 0;
++
++  EVP_MD_CTX_free (ctx);
++  return ok;
++}
++
++static gboolean
++send_client_finish (Tls *tls, GByteArray *out, GError **error)
++{
++  static const guint8 ccs = 1;
++
++  g_autoptr(GByteArray) cert = g_byte_array_new ();
++  g_autoptr(GByteArray) msg = g_byte_array_new ();
++  EVP_PKEY *ephemeral = EVP_EC_gen ("prime256v1");
++  guint8 point[POINT_SIZE];
++  guint8 sig[128];
++  guint8 finished[4 + VERIFY_SIZE] = { 20, 0, 0, VERIFY_SIZE };
++  gsize point_len = 0, sig_len = sizeof (sig);
++  gboolean ok;
++
++  ok = ephemeral &&
++       EVP_PKEY_get_octet_string_param (ephemeral, OSSL_PKEY_PARAM_PUB_KEY,
++                                        point, sizeof (point), &point_len) > 0 &&
++       point_len == POINT_SIZE && point[0] == 0x04 &&
++       derive_keys (tls, ephemeral);
++  EVP_PKEY_free (ephemeral);
++  if (!ok)
++    FAIL ("key exchange failed");
++
++  /* Both lengths count the bare certificate; two filler bytes follow. */
++  put_be (cert, CERT_SIZE, 3);
++  put_be (cert, CERT_SIZE, 3);
++  put_be (cert, 0, 2);
++  g_byte_array_append (cert, tls->host_cert, CERT_SIZE);
++
++  put_handshake (tls, msg, 11, cert->data, cert->len);
++  put_handshake (tls, msg, 16, point, sizeof (point));
++  if (!sign_transcript (tls, sig, &sig_len))
++    FAIL ("could not sign the handshake");
++  put_handshake (tls, msg, 15, sig, sig_len);
++
++  if (!finished_data (tls, "client finished", finished + 4))
++    FAIL ("could not compute the Finished message");
++
++  if (!put_record (tls, out, REC_HANDSHAKE, msg->data, msg->len, error) ||
++      !put_record (tls, out, REC_CCS, &ccs, 1, error))
++    return FALSE;
++  tls->tx_encrypted = TRUE;
++  return put_record (tls, out, REC_HANDSHAKE, finished, sizeof (finished), error);
++}
++
++static gboolean
++read_server_finish (Tls *tls, guint8 *data, gsize left, GError **error)
++{
++  guint8 expected[VERIFY_SIZE];
++  guint8 *body;
++  gsize len;
++
++  if (!take_record (tls, &data, &left, REC_CCS, &body, &len, error))
++    return FALSE;
++  if (len != 1 || body[0] != 1)
++    FAIL ("unexpected ChangeCipherSpec");
++  tls->rx_encrypted = TRUE;
++
++  if (!take_record (tls, &data, &left, REC_HANDSHAKE, &body, &len, error))
++    return FALSE;
++  if (left != 0 || len != 4 + VERIFY_SIZE || get_be (body, 4) != (20u << 24 | VERIFY_SIZE) ||
++      !finished_data (tls, "server finished", expected) ||
++      CRYPTO_memcmp (expected, body + 4, VERIFY_SIZE) != 0)
++    FAIL ("sensor could not prove its identity");
++  return TRUE;
++}
++
++/* ---- session ---- */
++
++static gboolean
++handshake_exchange (Tls *tls, GByteArray *records, guint8 *reply, gsize *reply_len,
++                    GError **error)
++{
++  static const guint8 header[4] = { CMD_TLS_DATA, 0, 0, 0 };
++  gssize n;
++
++  g_byte_array_prepend (records, header, sizeof (header));
++  n = tls->io->exchange (tls->io->user_data, records->data, records->len,
++                         reply, REPLY_SIZE, error);
++  if (n < 0)
++    return FALSE;
++  *reply_len = n;
++  return TRUE;
++}
++
++static gboolean
++check_active (Tls *tls, gboolean expected, GError **error)
++{
++  gboolean active;
++
++  if (!tls->io->tls_active (tls->io->user_data, &active, error))
++    return FALSE;
++  if (active != expected)
++    FAIL ("sensor %s a TLS session", active ? "still has" : "does not have");
++  return TRUE;
++}
++
++static gboolean
++session_open (Tls *tls, guint8 *reply, GError **error)
++{
++  g_autoptr(GByteArray) hello = g_byte_array_new ();
++  g_autoptr(GByteArray) finish = g_byte_array_new ();
++  gsize len;
++
++  return check_active (tls, FALSE, error) &&
++         send_client_hello (tls, hello, error) &&
++         handshake_exchange (tls, hello, reply, &len, error) &&
++         read_server_hello (tls, reply, len, error) &&
++         send_client_finish (tls, finish, error) &&
++         handshake_exchange (tls, finish, reply, &len, error) &&
++         read_server_finish (tls, reply, len, error) &&
++         check_active (tls, TRUE, error);
++}
++
++static gboolean
++session_exchange (Tls *tls, guint8 type, const guint8 *data, gsize len,
++                  guint8 *reply, guint8 **body, gsize *body_len, GError **error)
++{
++  g_autoptr(GByteArray) out = g_byte_array_new ();
++  gsize left;
++  gssize n;
++
++  if (!put_record (tls, out, type, data, len, error))
++    return FALSE;
++  n = tls->io->exchange (tls->io->user_data, out->data, out->len,
++                         reply, REPLY_SIZE, error);
++  if (n < 0)
++    return FALSE;
++  left = n;
++  if (!take_record (tls, &reply, &left, type, body, body_len, error))
++    return FALSE;
++  if (left != 0)
++    FAIL ("trailing data after a TLS record");
++  return TRUE;
++}
++
++static gboolean
++session_command (Tls *tls, const char *name, const guint8 *cmd, gsize len,
++                 guint8 *reply, GError **error)
++{
++  guint8 *body;
++  gsize body_len;
++
++  if (!session_exchange (tls, REC_DATA, cmd, len, reply, &body, &body_len, error))
++    return FALSE;
++  if (body_len < 2 || body[0] || body[1])
++    FAIL ("sensor refused %s with status 0x%02x%02x", name,
++          body_len < 2 ? 0xff : body[1], body_len < 2 ? 0xff : body[0]);
++  return TRUE;
++}
++
++static gboolean
++session_close (Tls *tls, guint8 *reply, GError **error)
++{
++  static const guint8 close_notify[2] = { 1, 0 };
++  guint8 *body;
++  gsize len;
++
++  if (!session_exchange (tls, REC_ALERT, close_notify, sizeof (close_notify),
++                         reply, &body, &len, error))
++    return FALSE;
++  if (len != 2 || body[1] != 0)
++    FAIL ("sensor did not confirm the end of the TLS session");
++  return check_active (tls, FALSE, error);
++}
++
++static void
++build_led_command (guint8 cmd[CMD_LED_SIZE])
++{
++  memset (cmd, 0, CMD_LED_SIZE);
++  cmd[0] = 0x39;
++  for (guint i = 0; i < 6; i++)
++    cmd[5 + i * 20 + 7] = 0x20;
++  cmd[5] = cmd[6] = 0xff; /* duration: until changed */
++  cmd[9] = 0x07;
++  cmd[10] = cmd[13] = cmd[14] = 0x96;
++}
++
++/* The sensor must have been reset over USB since its last BMKT command,
++ * otherwise it refuses both the handshake and the signal. The light stays on
++ * during BMKT commands, and the next USB reset switches it off. */
++gboolean
++synaptics_led_enable (const SynapticsLedIo *io, GBytes *pairing, GError **error)
++{
++  Tls tls = { .io = io };
++  gsize size;
++  const guint8 *data = g_bytes_get_data (pairing, &size);
++  g_autofree guint8 *reply = NULL;
++  guint8 host_point[POINT_SIZE], sensor_point[POINT_SIZE];
++  guint8 led[CMD_LED_SIZE];
++  gboolean ok = FALSE;
++
++  if (size != SYNAPTICS_LED_PAIRING_SIZE ||
++      !all_zero (data + EC_SIZE, KEY_FIELD - EC_SIZE) ||
++      !cert_get_point (data + KEY_FIELD, host_point) ||
++      !cert_get_point (data + KEY_FIELD + CERT_SIZE, sensor_point))
++    FAIL ("pairing data is malformed");
++
++  tls.host_cert = data + KEY_FIELD;
++  tls.host_key = load_key (host_point, data);
++  tls.sensor_key = load_key (sensor_point, NULL);
++  if (!tls.host_key || !tls.sensor_key)
++    {
++      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
++                   "pairing data contains no valid keys");
++      goto out;
++    }
++
++  tls.transcript = g_byte_array_new ();
++  reply = g_malloc0 (REPLY_SIZE);
++
++  build_led_command (led);
++
++  ok = session_open (&tls, reply, error) &&
++       session_command (&tls, "SIG_AL0_PIN", cmd_al0, sizeof (cmd_al0), reply, error) &&
++       session_command (&tls, "LED_EX2", led, sizeof (led), reply, error) &&
++       session_close (&tls, reply, error);
++
++out:
++  g_clear_pointer (&tls.transcript, g_byte_array_unref);
++  EVP_PKEY_free (tls.host_key);
++  EVP_PKEY_free (tls.sensor_key);
++  OPENSSL_cleanse (&tls, sizeof (tls));
++  return ok;
++}
+diff --git a/libfprint/drivers/synaptics/synaptics-led.h b/libfprint/drivers/synaptics/synaptics-led.h
+new file mode 100644
+index 000000000000..1156617d1542
+--- /dev/null
++++ b/libfprint/drivers/synaptics/synaptics-led.h
+@@ -0,0 +1,43 @@
++/*
++ * Finger-ready light for Synaptics sensors that drive the power LED
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ */
++
++#pragma once
++
++#include <gio/gio.h>
++
++/* Private key (68 bytes, little endian), host and sensor certificate. */
++#define SYNAPTICS_LED_PAIRING_SIZE (68 + 400 + 400)
++
++typedef struct
++{
++  /* Sends one request and reads one reply. Returns the reply length or -1. */
++  gssize (*exchange) (gpointer      user_data,
++                      const guint8 *request,
++                      gsize         request_len,
++                      guint8       *reply,
++                      gsize         reply_size,
++                      GError      **error);
++  /* Asks the sensor whether it currently has a TLS session. */
++  gboolean (*tls_active) (gpointer   user_data,
++                          gboolean  *active,
++                          GError   **error);
++  gpointer user_data;
++} SynapticsLedIo;
++
++GBytes * synaptics_led_load_pairing (const char *path,
++                                     GError    **error);
++
++gboolean synaptics_led_enable (const SynapticsLedIo *io,
++                               GBytes               *pairing,
++                               GError              **error);
+diff --git a/libfprint/drivers/synaptics/synaptics.c b/libfprint/drivers/synaptics/synaptics.c
+index 7f61284d3e2c..c965c1e8faa1 100644
+--- a/libfprint/drivers/synaptics/synaptics.c
++++ b/libfprint/drivers/synaptics/synaptics.c
+@@ -23,8 +23,15 @@
+ #include "fpi-byte-reader.h"
+ 
+ #include "synaptics.h"
++#include "synaptics-led.h"
+ #include "bmkt_message.h"
+ 
++#define LED_TIMEOUT_MS 500
++#define LED_MAX_FAILURES 3
++/* The sensor stalls the endpoint when a command follows the previous reply
++ * immediately. 0.2 ms were enough on the ZBook Ultra G1a. */
++#define LED_COMMAND_GAP_US 2000
++
+ G_DEFINE_TYPE (FpiDeviceSynaptics, fpi_device_synaptics, FP_TYPE_DEVICE)
+ 
+ static void init_identify_msg (FpDevice *device);
+@@ -1199,6 +1206,172 @@ clear_storage (FpDevice *device)
+ }
+ 
+ 
++static gssize
++led_exchange (gpointer      user_data,
++              const guint8 *request,
++              gsize         request_len,
++              guint8       *reply,
++              gsize         reply_size,
++              GError      **error)
++{
++  GUsbDevice *usb_dev = user_data;
++  gsize actual = 0;
++
++  if (!g_usb_device_bulk_transfer (usb_dev, USB_EP_REQUEST, (guint8 *) request,
++                                   request_len, &actual, LED_TIMEOUT_MS, NULL, error))
++    return -1;
++  if (actual != request_len)
++    {
++      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED, "short write");
++      return -1;
++    }
++  if (!g_usb_device_bulk_transfer (usb_dev, USB_EP_REPLY, reply, reply_size,
++                                   &actual, LED_TIMEOUT_MS, NULL, error))
++    return -1;
++
++  g_usleep (LED_COMMAND_GAP_US);
++  return actual;
++}
++
++static gboolean
++led_tls_active (gpointer user_data, gboolean *active, GError **error)
++{
++  guint8 status[2] = { 0 };
++  gsize actual = 0;
++
++  if (!g_usb_device_control_transfer (user_data,
++                                      G_USB_DEVICE_DIRECTION_DEVICE_TO_HOST,
++                                      G_USB_DEVICE_REQUEST_TYPE_VENDOR,
++                                      G_USB_DEVICE_RECIPIENT_DEVICE,
++                                      0x14, 0, 0, status, sizeof (status),
++                                      &actual, LED_TIMEOUT_MS, NULL, error))
++    return FALSE;
++  if (actual != sizeof (status) || status[0] > 1 || status[1] != 0)
++    {
++      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
++                           "unknown TLS status");
++      return FALSE;
++    }
++  *active = status[0] == 1;
++  return TRUE;
++}
++
++/* Resets the sensor and makes sure that it takes commands again. A TLS session
++ * that was cut off survives the reset; the sensor drops it with the next plain
++ * command, which it answers with an error. */
++static gboolean
++led_reset_sensor (FpiDeviceSynaptics *self, GError **error)
++{
++  GUsbDevice *usb_dev = fpi_device_get_usb_device (FP_DEVICE (self));
++  const guint8 get_version = SENSOR_CMD_GET_VERSION;
++  guint8 reply[256];
++
++  self->led_sensor_fresh = FALSE;
++  if (!g_usb_device_reset (usb_dev, error))
++    return FALSE;
++
++  for (gint i = 0; i < 3; i++)
++    {
++      gssize len = led_exchange (usb_dev, &get_version, 1, reply, sizeof (reply), error);
++
++      if (len < 0)
++        return FALSE;
++      if (len >= 2 && reply[0] == 0 && reply[1] == 0)
++        {
++          self->led_sensor_fresh = TRUE;
++          return TRUE;
++        }
++    }
++
++  g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
++                       "sensor does not recover");
++  return FALSE;
++}
++
++static GBytes *
++led_get_pairing (FpiDeviceSynaptics *self)
++{
++  GUsbDevice *usb_dev = fpi_device_get_usb_device (FP_DEVICE (self));
++  const char *path = secure_getenv ("LIBFPRINT_SYNAPTICS_LED_PAIRING");
++  GBytes *pairing;
++
++  g_autoptr(GError) error = NULL;
++
++  if (g_usb_device_get_pid (usb_dev) != SYNAPTICS_PRODUCT_ID_LED)
++    return NULL;
++
++  pairing = synaptics_led_load_pairing (path ? path : SYNAPTICS_LED_PAIRING_PATH, &error);
++  if (!pairing && !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND))
++    g_warning ("Finger-ready light not available: %s", error->message);
++  return pairing;
++}
++
++/* Switches on the light the sensor shows while it waits for a finger. Needs
++ * the USB interface to be claimed. The light is purely cosmetic: a failure must
++ * never keep anybody from using the sensor. So it is only logged, the sensor
++ * is put back into a clean state, and after a few failures in a row the light
++ * stays off until the next start. */
++static void
++led_enable (FpiDeviceSynaptics *self)
++{
++  const SynapticsLedIo io = {
++    led_exchange, led_tls_active, fpi_device_get_usb_device (FP_DEVICE (self))
++  };
++  gint64 start = g_get_monotonic_time ();
++
++  g_autoptr(GBytes) pairing = NULL;
++  g_autoptr(GError) reset_error = NULL;
++
++  if (self->led_failures >= LED_MAX_FAILURES)
++    return;
++
++  pairing = led_get_pairing (self);
++  if (!pairing)
++    return;
++
++  for (gint attempt = 0; attempt < 2; attempt++)
++    {
++      g_autoptr(GError) error = NULL;
++
++      /* After a BMKT command the sensor only accepts TLS again once reset. */
++      if ((self->led_sensor_fresh || led_reset_sensor (self, &error)) &&
++          synaptics_led_enable (&io, pairing, &error))
++        {
++          self->led_on = TRUE;
++          self->led_failures = 0;
++          fp_dbg ("Finger-ready light on after %d ms",
++                  (int) ((g_get_monotonic_time () - start) / 1000));
++          return;
++        }
++
++      self->led_sensor_fresh = FALSE;
++      g_warning ("Could not switch on the finger-ready light: %s", error->message);
++    }
++
++  self->led_failures++;
++  if (!led_reset_sensor (self, &reset_error))
++    g_warning ("Could not reset the sensor: %s", reset_error->message);
++}
++
++/* A reset is enough to switch the light off, and it leaves the sensor ready
++ * for led_enable() the next time. */
++static void
++led_disable (FpiDeviceSynaptics *self)
++{
++  if (!self->led_on)
++    return;
++
++  self->led_on = FALSE;
++  for (gint attempt = 0; attempt < 2; attempt++)
++    {
++      g_autoptr(GError) error = NULL;
++
++      if (led_reset_sensor (self, &error))
++        return;
++      g_warning ("Could not switch off the finger-ready light: %s", error->message);
++    }
++}
++
+ static void
+ prob_msg_cb (FpiDeviceSynaptics *self,
+              bmkt_response_t    *resp,
+@@ -1259,6 +1432,7 @@ dev_probe (FpDevice *device)
+   const guint8 *data;
+   gboolean read_ok = TRUE;
+   g_autofree gchar *serial = NULL;
++  g_autoptr(GBytes) led_pairing = NULL;
+   gboolean retry = TRUE;
+ 
+   G_DEBUG_HERE ();
+@@ -1349,6 +1523,20 @@ dev_probe (FpDevice *device)
+   fp_dbg ("Target: %d", self->mis_version.target);
+   fp_dbg ("Product: %d", self->mis_version.product);
+ 
++  /* FPS_INIT would only be undone by another reset before the light can be
++   * switched on. Opening the device sends it anyway. */
++  led_pairing = led_get_pairing (self);
++  if (led_pairing)
++    {
++      self->led_sensor_fresh = TRUE;
++      serial = g_usb_device_get_string_descriptor (usb_dev,
++                                                   g_usb_device_get_serial_number_index (usb_dev),
++                                                   &error);
++      g_usb_device_close (usb_dev, NULL);
++      fpi_device_probe_complete (device, serial, NULL, error);
++      return;
++    }
++
+   synaptics_sensor_cmd (self, 0, BMKT_CMD_FPS_INIT, NULL, 0, prob_msg_cb);
+ 
+   return;
+@@ -1366,7 +1554,25 @@ fps_init_msg_cb (FpiDeviceSynaptics *self,
+   if (error)
+     {
+       if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+-        g_clear_error (&error);
++        {
++          g_clear_error (&error);
++        }
++      else if (self->led_on && !self->led_init_retried)
++        {
++          g_autoptr(GError) reset_error = NULL;
++
++          g_warning ("Initializing after switching on the light failed, trying again: %s",
++                     error->message);
++          self->led_init_retried = TRUE;
++          if (led_reset_sensor (self, &reset_error))
++            {
++              g_clear_error (&error);
++              self->led_sensor_fresh = FALSE;
++              synaptics_sensor_cmd (self, 0, BMKT_CMD_FPS_INIT, NULL, 0, fps_init_msg_cb);
++              return;
++            }
++          g_warning ("Could not reset the sensor: %s", reset_error->message);
++        }
+ 
+       fpi_device_open_complete (FP_DEVICE (self), error);
+       return;
+@@ -1388,6 +1594,7 @@ fps_init_msg_cb (FpiDeviceSynaptics *self,
+                                 fpi_device_error_new (FP_DEVICE_ERROR_GENERAL));
+     }
+ }
++
+ static void
+ fps_deinit_cb (FpiDeviceSynaptics *self,
+                bmkt_response_t    *resp,
+@@ -1395,6 +1602,8 @@ fps_deinit_cb (FpiDeviceSynaptics *self,
+ {
+   g_autoptr(GError) err = NULL;
+ 
++  led_disable (self);
++
+   /* Release usb interface */
+   g_usb_device_release_interface (fpi_device_get_usb_device (FP_DEVICE (self)), 0, 0, &err);
+   if (!error)
+@@ -1435,6 +1644,11 @@ dev_init (FpDevice *device)
+   if (!g_usb_device_claim_interface (fpi_device_get_usb_device (device), 0, 0, &error))
+     goto error;
+ 
++  /* Has to happen before FPS_INIT, the sensor refuses it afterwards. */
++  led_enable (self);
++  self->led_sensor_fresh = FALSE;
++  self->led_init_retried = FALSE;
++
+   synaptics_sensor_cmd (self, 0, BMKT_CMD_FPS_INIT, NULL, 0, fps_init_msg_cb);
+ 
+   return;
+diff --git a/libfprint/drivers/synaptics/synaptics.h b/libfprint/drivers/synaptics/synaptics.h
+index 6138db3f72e6..cef9ddce65b5 100644
+--- a/libfprint/drivers/synaptics/synaptics.h
++++ b/libfprint/drivers/synaptics/synaptics.h
+@@ -23,6 +23,10 @@
+ 
+ #define SYNAPTICS_VENDOR_ID 0x06cb
+ 
++/* HP ZBook Ultra G1a: the sensor drives the power LED */
++#define SYNAPTICS_PRODUCT_ID_LED 0x0106
++#define SYNAPTICS_LED_PAIRING_PATH "/etc/libfprint/synaptics-led.pairing"
++
+ G_DECLARE_FINAL_TYPE (FpiDeviceSynaptics, fpi_device_synaptics, FPI, DEVICE_SYNAPTICS, FpDevice)
+ 
+ 
+@@ -128,4 +132,10 @@ struct _FpiDeviceSynaptics
+   struct syna_enroll_resp_data enroll_resp_data;
+   syna_state_t                 state;
+   GError                      *delay_error;
++
++  /* Finger-ready light, see synaptics-led.c */
++  gboolean                     led_on;
++  gboolean                     led_sensor_fresh; /* reset, no BMKT command since */
++  gboolean                     led_init_retried;
++  guint                        led_failures;
+ };
+diff --git a/libfprint/meson.build b/libfprint/meson.build
+index f11533caba90..643177fdbc05 100644
+--- a/libfprint/meson.build
++++ b/libfprint/meson.build
+@@ -128,6 +128,7 @@ driver_sources = {
+     'virtual_device_storage' : files('drivers/virtual-device-storage.c'),
+     'synaptics' : files(
+         'drivers/synaptics/synaptics.c',
++        'drivers/synaptics/synaptics-led.c',
+         'drivers/synaptics/bmkt_message.c',
+     ),
+     'goodixmoc' : files(
+diff --git a/meson.build b/meson.build
+index ab09dc1d87c3..1023ed92d40f 100644
+--- a/meson.build
++++ b/meson.build
+@@ -133,7 +133,7 @@ drivers_info = {
+     'egismoc': {},
+     'egis_etu905': {},
+     'vcom5s': {},
+-    'synaptics': {},
++    'synaptics': { 'helper': ['openssl'] },
+     'elan': { 'endian_dependent': true },
+     'elanmoc': {},
+     'uru4000': { 'helper': ['openssl'] },
